@@ -492,14 +492,22 @@ def build_grouped_bar_chart(
     Retorna:
         Objeto go.Figure configurado para exibição no Streamlit.
     """
+    working_df = df.copy()
+    if x_col == "rotulo_ano" and "rotulo_ano" not in working_df.columns and "ano" in working_df.columns:
+        valid_years = pd.to_numeric(working_df["ano"], errors="coerce")
+        max_year = valid_years.max()
+        working_df["rotulo_ano"] = valid_years.apply(
+            lambda y: "YTD" if pd.notna(y) and y == max_year else (str(int(y)) if pd.notna(y) else "")
+        )
+
     validate_required_columns(
-        df=df,
+        df=working_df,
         required_columns=[x_col, y_col, series_col],
         chart_name="grouped bar chart",
     )
 
     figure = go.Figure()
-    valid_df = df.dropna(subset=[y_col])
+    valid_df = working_df.dropna(subset=[y_col])
     if valid_df.empty:
         layout = build_base_layout(title)
         layout["height"] = 320

@@ -63,6 +63,7 @@ investment-visualizer/
 │   ├── silver/
 │   │   ├── snapshots/            # Snapshots particionados limpos e tipados
 │   │   ├── tickers_cache/        # Cache persistente de cotações B3 (Parquet e CSV)
+│   │   ├── tickers_cache_backup/ # Backup automático do último cache de cotações válido
 │   │   └── cdi_cache/            # Cache persistente do CDI diário BCB SGS 12 (Parquet e CSV)
 │   └── gold/
 │       └── YYYYMM/               # Partições mensais com os 10 datasets prontos para a UI
@@ -139,10 +140,11 @@ flowchart TD
    - Fundos imobiliários são normalizados para `tipo = "stock"`.
    - Reservas de liquidez declaradas explicitamente com `tipo` em `("reserva", "reserva de emergencia", "reserva de emergência", "caixinha")` recebem `metodo_retorno = "cdi"` e são normalizadas para `tipo = "renda fixa"` (para manter a distribuição nos gráficos de pizza); todos os demais ativos (incluindo CDBs/títulos de renda fixa convencionais, mesmo com "CDI" no nome) recebem `metodo_retorno = "cota"`.
    - Criptoativos e tickers listados em `INTERNATIONAL_TICKERS` recebem `exposicao = "internacional"`; demais recebem `"nacional"`.
-6. **Cotações e Cache (`pipelines/silver/tickers.py`):**
-   - Tickers de ações sem preço informado são consultados no Yahoo Finance via `yfinance` com sufixo `.SA` e lookback de 7 dias.
-   - O cache persistente (`data/silver/tickers_cache/`) é atualizado deduplicando por `(ticker, data_preco)`.
-   - Aplica-se primeiro o join exato por data de apuração e, como contingência, fallback para o preço mais recente válido.
+6. **Imutabilidade Histórica, Cotações e Cache (`pipelines/silver/tickers.py` e `transformations.py`):**
+   - **Imutabilidade de Meses Consolidados:** Antes de consultar o Yahoo Finance, `_apply_immutable_historical_prices` reaproveita automaticamente o `preco_atual` dos snapshots Silver de partições anteriores (`< partição corrente`) para todas as posições com `data_apuracao < MAX(data_apuracao)` sem preço informado no Bronze, impedindo alterações retroativas em meses já fechados.
+   - **Busca Restrita ao Mês Corrente:** `get_tickers_price` consulta no Yahoo Finance via `yfinance` (sufixo `.SA`, lookback de 7 dias) **exclusivamente** os tickers de ações sem preço na `MAX(data_apuracao)`.
+   - **Cache com Salvaguarda:** `handler_tickers_cache` atualiza `data/silver/tickers_cache/` deduplicando por `(ticker, data_preco)` e grava automaticamente uma cópia de segurança em `data/silver/tickers_cache_backup/` antes de cada substituição.
+   - **Join Exato + Fallback Temporal Seguro:** Aplica primeiro o join exato por `(ticker, data_apuracao)`; para posições ainda sem preço, utiliza o cache mais próximo com `cache.data_apuracao <= data_apuracao` (priorizando sempre datas passadas/iguais para nunca contaminar meses anteriores com cotações futuras).
 7. **CDI Oficial e Cache (`pipelines/silver/cdi.py`):**
    - Acionado exclusivamente quando existem posições com `metodo_retorno = "cdi"` no dataset Silver (caso contrário, `cdi_periodo_pct` é projetada como nula sem chamadas externas).
    - Consulta a API pública REST do Banco Central do Brasil (SGS Série 12 — CDI diário): `https://api.bcb.gov.br/dados/serie/bcdata.sgs.12/dados?formato=json&dataInicial=dd/MM/yyyy&dataFinal=dd/MM/yyyy` (com busca incremental, janelas de até 5 anos e fallback gracioso via cache local).
@@ -228,7 +230,7 @@ A camada Gold processa o snapshot Silver gerado e entrega **10 datasets** modela
 * **Comportamento nos Gráficos (`app/components/charts.py`):**
   - Nos **Absolutos** (`valor_total`): Exibe o último snapshot apurado de cada ano (ex: `2025` e `YTD`).
   - Nos **Percentuais** (`variacao_percentual`): Registros com variação `NaN` (ex: ativos recém-adquiridos com apenas 1 snapshot) são filtrados defensivamente, mantendo apenas barras com retornos válidos.
-  - **Estado Vazio Elegante:** Caso todas as séries filtradas possuam valores nulos (`valid_df.empty`), tanto `build_grouped_bar_chart` quanto `build_line_chart` aplicam `build_base_layout(title)`, ocultam os eixos numéricos e exibem uma anotação centralizada (`"Sem histórico suficiente para cálculo de variação"` nas barras e `"Sem dados suficientes para exibição"` nas linhas).
+  - **Estado Vazio Elegante e Retrocompatibilidade de Time Travel:** Caso todas as séries filtradas possuam valores nulos (`valid_df.empty`), tanto `build_grouped_bar_chart` quanto `build_line_chart` aplicam `build_base_layout(title)`, ocultam os eixos numéricos e exibem uma anotação centralizada (`"Sem histórico suficiente para cálculo de variação"` nas barras e `"Sem dados suficientes para exibição"` nas linhas). Adicionalmente, ao ler snapshots Gold históricos anteriores à criação de `rotulo_ano`, `build_grouped_bar_chart` deriva `rotulo_ano` dinamicamente a partir de `ano` (`"YTD"` para o maior ano do snapshot e `str(ano)` para os anteriores), mantendo o Time Travel funcional.
 
 ### 6.7 Padronização Dinâmica de Cores e Ordenação nos Gráficos (`app/components/charts.py`)
 * **Problema Resolvido:** Atribuir cores pelo índice de aparição no DataFrame (`unique()`) fazia a mesma série (ativo ou instituição) trocar de cor entre gráficos de linha e barra, entre seções de Absolutos e Percentuais (quando séries com `NaN` eram descartadas) e nos gráficos de pizza entre abas.

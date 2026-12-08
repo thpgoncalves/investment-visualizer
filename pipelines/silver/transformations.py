@@ -3,7 +3,9 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+import pandas as pd
 from pyspark.sql import functions as F
+from pyspark.sql import types as T
 from pyspark.sql.dataframe import DataFrame
 from pyspark.sql.window import Window
 
@@ -269,11 +271,130 @@ def apply_asset_business_rules(df: DataFrame) -> DataFrame:
     return df_result
 
 
+def _apply_immutable_historical_prices(
+    df: DataFrame,
+    snapshots_dir: Path | None = None,
+) -> DataFrame:
+    """
+    Preserva a imutabilidade dos preços unitários de meses já consolidados (DEB-01).
+    Para posições de datas anteriores à MAX(data_apuracao) cujo `preco_atual` esteja ausente
+    no arquivo Bronze, reaproveita o `preco_atual` congelado nos snapshots Silver de partições
+    anteriores (priorizando o snapshot mais recente anterior à partição corrente).
+
+    Parâmetros:
+        df: DataFrame PySpark da camada Silver antes do enriquecimento de cotações.
+        snapshots_dir: Diretório opcional contendo os snapshots Silver históricos.
+
+    Retorna:
+        DataFrame PySpark com `preco_atual` preenchido para meses históricos já consolidados.
+    """
+    spark = df.sparkSession
+    max_date_row = df.agg(F.max("data_apuracao").alias("max_date")).first()
+    max_date = max_date_row["max_date"] if max_date_row else None
+    if max_date is None:
+        return df
+
+    current_partition = f"{max_date.year}{max_date.month:02d}"
+    resolved_dir = (
+        snapshots_dir
+        if snapshots_dir is not None
+        else Path(__file__).resolve().parents[2] / "data" / "silver" / "snapshots"
+    )
+    if not resolved_dir.exists():
+        return df
+
+    candidate_files = sorted(
+        [
+            file_path
+            for file_path in resolved_dir.glob("*_silver_snapshot.csv")
+            if file_path.name[:6].isdigit() and file_path.name[:6] < current_partition
+        ],
+        key=lambda p: p.name[:6],
+        reverse=True,
+    )
+    if not candidate_files:
+        return df
+
+    history_frames: list[pd.DataFrame] = []
+    for priority_idx, file_path in enumerate(candidate_files):
+        try:
+            snap_df = pd.read_csv(
+                file_path,
+                usecols=["data_apuracao", "instituicao_fin", "nome", "preco_atual"],
+            )
+        except Exception as exc:
+            logger.warning("⚠️ 🥈 SILVER | Could not read historical snapshot %s: %s", file_path.name, exc)
+            continue
+
+        snap_df["data_apuracao"] = pd.to_datetime(snap_df["data_apuracao"], errors="coerce").dt.date
+        snap_df["preco_atual"] = pd.to_numeric(snap_df["preco_atual"], errors="coerce")
+        snap_df = snap_df.dropna(subset=["data_apuracao", "instituicao_fin", "nome", "preco_atual"])
+        snap_df = snap_df[(snap_df["data_apuracao"] < max_date) & (snap_df["preco_atual"] > 0)].copy()
+        if not snap_df.empty:
+            snap_df["_priority"] = priority_idx
+            history_frames.append(snap_df)
+
+    if not history_frames:
+        return df
+
+    df_hist_pd = (
+        pd.concat(history_frames, ignore_index=True)
+        .sort_values("_priority", ascending=True)
+        .drop_duplicates(subset=["data_apuracao", "instituicao_fin", "nome"], keep="first")
+        .drop(columns=["_priority"])
+        .reset_index(drop=True)
+    )
+
+    hist_schema = T.StructType([
+        T.StructField("data_apuracao", T.DateType(), False),
+        T.StructField("instituicao_fin", T.StringType(), False),
+        T.StructField("nome", T.StringType(), False),
+        T.StructField("_hist_preco_atual", T.DoubleType(), True),
+    ])
+    df_hist_spark = spark.createDataFrame(
+        df_hist_pd.rename(columns={"preco_atual": "_hist_preco_atual"}),
+        schema=hist_schema,
+    )
+
+    df_result = (
+        df.alias("curr")
+        .join(
+            df_hist_spark.alias("hist"),
+            on=(
+                (F.col("curr.data_apuracao") == F.col("hist.data_apuracao"))
+                & (F.col("curr.instituicao_fin") == F.col("hist.instituicao_fin"))
+                & (F.col("curr.nome") == F.col("hist.nome"))
+            ),
+            how="left",
+        )
+        .select(
+            "curr.*",
+            F.col("hist._hist_preco_atual"),
+        )
+        .withColumn(
+            "preco_atual",
+            F.when(
+                (F.col("data_apuracao") < F.lit(max_date)) & F.col("preco_atual").isNull(),
+                F.col("_hist_preco_atual"),
+            ).otherwise(F.col("preco_atual")),
+        )
+        .drop("_hist_preco_atual")
+    )
+
+    logger.info(
+        "🥈 SILVER | Immutable historical prices applied | cutoff_date<%s | reference_snapshots=%s",
+        max_date,
+        len(candidate_files),
+    )
+    return df_result
+
+
 def _enrich_with_ticker_prices(df: DataFrame, df_cache: DataFrame) -> DataFrame:
     """
     Mescla as cotações do cache com o DataFrame Silver.
-    Aplica join exato por data de apuração e fallback para o preço mais recente válido,
-    calculando o 'valor_total' da posição ao final.
+    Aplica join exato por data de apuração e, apenas para posições ainda sem preço,
+    fallback temporalmente seguro (priorizando cotações anteriores/iguais à data de apuração
+    e, em último caso, a data mais próxima disponível), calculando o 'valor_total' ao final.
 
     Parâmetros:
         df: DataFrame PySpark de ativos tipado.
@@ -305,7 +426,6 @@ def _enrich_with_ticker_prices(df: DataFrame, df_cache: DataFrame) -> DataFrame:
     )
 
     if missing_price_df.limit(1).count():
-        latest_cache_date = df_cache.agg(F.max("data_apuracao").alias("date")).first()["date"]
         fallback_samples = [
             row.asDict(recursive=True)
             for row in (
@@ -316,30 +436,63 @@ def _enrich_with_ticker_prices(df: DataFrame, df_cache: DataFrame) -> DataFrame:
             )
         ]
         logger.warning(
-            "⚠️ 📈 PRICE | Same-day price not found | fallback_date=%s | positions=%s",
-            latest_cache_date,
+            "⚠️ 📈 PRICE | Same-day price not found | applying temporal nearest-cache fallback | positions=%s",
             fallback_samples,
         )
 
-        fallback_window = Window.partitionBy("ticker").orderBy(F.col("data_apuracao").desc())
-
-        fallback_cache = (
+        valid_cache = (
             df_cache
             .filter(F.col("close").isNotNull() & ~F.isnan("close") & (F.col("close") > 0))
-            .withColumn("_rn", F.row_number().over(fallback_window))
-            .filter(F.col("_rn") == 1)
-            .drop("_rn")
             .select(
-                "ticker",
-                F.col("close").alias("_fallback_close"),
+                F.col("ticker").alias("_fb_ticker"),
+                F.col("data_apuracao").alias("_fb_cache_date"),
+                F.col("close").alias("_fb_close"),
+            )
+        )
+
+        missing_keys = (
+            missing_price_df
+            .select(
+                F.col("nome").alias("_pos_ticker"),
+                F.col("data_apuracao").alias("_pos_date"),
+            )
+            .distinct()
+        )
+
+        temporal_window = Window.partitionBy("_pos_ticker", "_pos_date").orderBy(
+            F.col("_is_future").asc(),
+            F.col("_day_distance").asc(),
+            F.col("_fb_cache_date").desc(),
+        )
+
+        fallback_matches = (
+            missing_keys
+            .join(valid_cache, on=F.col("_pos_ticker") == F.col("_fb_ticker"), how="inner")
+            .withColumn(
+                "_is_future",
+                F.when(F.col("_fb_cache_date") <= F.col("_pos_date"), F.lit(0)).otherwise(F.lit(1)),
+            )
+            .withColumn(
+                "_day_distance",
+                F.abs(F.datediff(F.col("_pos_date"), F.col("_fb_cache_date"))),
+            )
+            .withColumn("_rn", F.row_number().over(temporal_window))
+            .filter(F.col("_rn") == 1)
+            .select(
+                F.col("_pos_ticker").alias("_match_ticker"),
+                F.col("_pos_date").alias("_match_date"),
+                F.col("_fb_close").alias("_fallback_close"),
             )
         )
 
         df_enriched = (
             df_enriched.alias("a")
             .join(
-                fallback_cache.alias("b"),
-                on=F.col("a.nome") == F.col("b.ticker"),
+                fallback_matches.alias("b"),
+                on=(
+                    (F.col("a.nome") == F.col("b._match_ticker"))
+                    & (F.col("a.data_apuracao") == F.col("b._match_date"))
+                ),
                 how="left",
             )
             .select(
@@ -378,7 +531,8 @@ def _enrich_with_ticker_prices(df: DataFrame, df_cache: DataFrame) -> DataFrame:
 
 def enrich_with_prices(df: DataFrame) -> DataFrame:
     """
-    Busca cotações faltantes no Yahoo Finance, atualiza o cache local
+    Preserva preços históricos imutáveis de snapshots Silver anteriores (DEB-01),
+    busca cotações faltantes do mês corrente no Yahoo Finance, atualiza o cache local
     e integra os preços às posições acionárias da camada Silver.
 
     Parâmetros:
@@ -388,8 +542,12 @@ def enrich_with_prices(df: DataFrame) -> DataFrame:
         DataFrame PySpark enriquecido com preços de mercado atualizados.
     """
     log_section_separator(logger)
-    logger.info("📈 YAHOO | Fetching ticker prices")
-    df_price = get_tickers_price(df)
+    logger.info("🥈 SILVER | Reusing immutable prices from previous snapshots")
+    df_with_history = _apply_immutable_historical_prices(df)
+
+    log_section_separator(logger)
+    logger.info("📈 YAHOO | Fetching ticker prices (latest date only)")
+    df_price = get_tickers_price(df_with_history)
 
     log_section_separator(logger)
     logger.info("💾 CACHE | Updating ticker prices")
@@ -397,7 +555,7 @@ def enrich_with_prices(df: DataFrame) -> DataFrame:
 
     log_section_separator(logger)
     logger.info("🥈 SILVER | Merging ticker prices")
-    df_enriched = _enrich_with_ticker_prices(df, df_cache)
+    df_enriched = _enrich_with_ticker_prices(df_with_history, df_cache)
 
     df_result = df_enriched
     return df_result

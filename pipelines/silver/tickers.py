@@ -12,55 +12,75 @@ from pyspark.sql.dataframe import DataFrame
 
 logger = logging.getLogger(__name__)
 
+
 def get_tickers_price(df: DataFrame, lookback_days: int = 7) -> DataFrame:
     """
-        Busca no Yahoo Finance o preço de fechamento mais recente disponível para cada ticker de ação presente no DataFrame de entrada. 
-        A função considera apenas registros com `tipo = "stock"` e `preco_atual` vazio,
-        extrai os tickers distintos da coluna `nome` e adiciona o sufixo `.SA` quando necessário para consulta no Yahoo.
+    Busca no Yahoo Finance o preço de fechamento mais recente disponível para cada ticker de ação
+    presente na data mais recente de apuração (MAX(data_apuracao)) do DataFrame de entrada.
 
-        A busca é feita no intervalo entre a data atual menos `lookback_days` e a data atual. 
-        Para cada ticker, é selecionado o fechamento mais recente com valor válido (`close` não nulo e maior que zero), 
-        preservando no retorno o ticker original do DataFrame de entrada, sem o sufixo usado internamente na consulta.
+    Regra de Imutabilidade (DEB-01):
+        A consulta ao Yahoo Finance é restrita exclusivamente às posições com `tipo = "stock"` e
+        `preco_atual` vazio pertencentes à `MAX(data_apuracao)`, evitando consultas desnecessárias
+        a ativos descontinuados/vendidos de meses passados.
 
-        Retorna um DataFrame Spark com as colunas `data_preco`, `ticker`, `close`, `extracted_at` e `data_apuracao`. 
-        Assume que a quantidade de tickers distintos é pequena o suficiente para ser coletada no driver.
+    Parâmetros:
+        df: DataFrame PySpark da camada Silver.
+        lookback_days: Janela retroativa em dias corridos para busca no Yahoo Finance.
+
+    Retorna:
+        DataFrame Spark com as colunas `data_preco`, `ticker`, `close`, `extracted_at` e `data_apuracao`.
     """
-    
     spark = df.sparkSession
 
     cutoff = date.today()
     start = cutoff - timedelta(days=lookback_days)
-    
-    df_filtrado = (df
-                   .filter(F.col('tipo') == F.lit("stock"))
-                   .filter(F.col('preco_atual').isNull())
-                   .select(F.col('nome').alias('ticker'))
-                   .filter(F.col('ticker').isNotNull() & (F.col('ticker') != ''))
-                   .distinct()
-    )
 
+    max_date_row = df.agg(F.max("data_apuracao").alias("max_date")).first()
+    max_date = max_date_row["max_date"] if max_date_row else None
 
     schema = T.StructType([
-            T.StructField("data_preco", T.DateType(), False),
-            T.StructField("ticker", T.StringType(), False),
-            T.StructField("close", T.DoubleType(), True),
-            T.StructField("extracted_at", T.TimestampType(), False)
-        ])
+        T.StructField("data_preco", T.DateType(), False),
+        T.StructField("ticker", T.StringType(), False),
+        T.StructField("close", T.DoubleType(), True),
+        T.StructField("extracted_at", T.TimestampType(), False),
+        T.StructField("data_apuracao", T.DateType(), False),
+    ])
 
-    tickers_list = [r['ticker'] for r in df_filtrado.collect()]
+    raw_schema = T.StructType([
+        T.StructField("data_preco", T.DateType(), False),
+        T.StructField("ticker", T.StringType(), False),
+        T.StructField("close", T.DoubleType(), True),
+        T.StructField("extracted_at", T.TimestampType(), False),
+    ])
+
+    if max_date is None:
+        empty_df = spark.createDataFrame([], schema)
+        return empty_df
+
+    df_filtrado = (
+        df
+        .filter(F.col("data_apuracao") == F.lit(max_date))
+        .filter(F.col("tipo") == F.lit("stock"))
+        .filter(F.col("preco_atual").isNull())
+        .select(F.col("nome").alias("ticker"))
+        .filter(F.col("ticker").isNotNull() & (F.col("ticker") != ""))
+        .distinct()
+    )
+
+    tickers_list = [r["ticker"] for r in df_filtrado.collect()]
     if not tickers_list:
-        return spark.createDataFrame([], schema)
-    
-    def _to_yahoo_ticker(ticker:str) -> str:
+        logger.info("📈 YAHOO | No missing stock prices on latest date (%s); skipping lookup", max_date)
+        empty_df = spark.createDataFrame([], schema)
+        return empty_df
+
+    def _to_yahoo_ticker(ticker: str) -> str:
         """
-            Converte o ticker para o formato esperado pelo Yahoo Finance. 
-            Caso o valor já possua um sufixo, ele é mantido; caso contrário, é adicionado `.SA`, assumindo negociação na B3.
+        Converte o ticker para o formato esperado pelo Yahoo Finance.
+        Caso o valor já possua um sufixo, ele é mantido; caso contrário, é adicionado `.SA`, assumindo negociação na B3.
         """
-        if "." in ticker:
-            return ticker
-        
-        return f"{ticker}.SA"
-    
+        yahoo_symbol = ticker if "." in ticker else f"{ticker}.SA"
+        return yahoo_symbol
+
     yahoo_map = {_to_yahoo_ticker(t): t for t in tickers_list}
     yahoo_ticker_list = list(yahoo_map.keys())
 
@@ -90,14 +110,11 @@ def get_tickers_price(df: DataFrame, lookback_days: int = 7) -> DataFrame:
 
     extracted_at = datetime.now()
 
-    # Função interna: extrai a série de "Close" para um ticker, lidando com retorno 1-ticker vs multi-ticker
     def _close_series_for_ticker(yahoo_t: str):
         """
-            Extrai a série de fechamento (`Close`) de um ticker a partir do retorno do Yahoo Finance, 
-            tratando tanto cenários com um único ticker quanto com múltiplos tickers. 
-            Organiza o resultado em um DataFrame pandas com as colunas `data_preco`, `ticker`, `close` e `extracted_at`.
-
-            Em caso de erro no processamento do ticker, registra a mensagem e retorna `None`.
+        Extrai a série de fechamento (`Close`) de um ticker a partir do retorno do Yahoo Finance,
+        tratando tanto cenários com um único ticker quanto com múltiplos tickers.
+        Organiza o resultado em um DataFrame pandas com as colunas `data_preco`, `ticker`, `close` e `extracted_at`.
         """
         try:
             if isinstance(data.columns, pd.MultiIndex):
@@ -110,10 +127,11 @@ def get_tickers_price(df: DataFrame, lookback_days: int = 7) -> DataFrame:
             df_close["ticker"] = yahoo_t
             df_close["extracted_at"] = extracted_at
 
-            return df_close[["data_preco", "ticker", "close", "extracted_at"]]
+            result_close = df_close[["data_preco", "ticker", "close", "extracted_at"]]
+            return result_close
         except Exception:
             return None
-        
+
     dfs = []
     for yahoo_t in yahoo_ticker_list:
         df_ticker = _close_series_for_ticker(yahoo_t)
@@ -136,33 +154,33 @@ def get_tickers_price(df: DataFrame, lookback_days: int = 7) -> DataFrame:
             cutoff,
             missing_tickers,
         )
-        return spark.createDataFrame([], schema)
+        empty_df = spark.createDataFrame([], schema)
+        return empty_df
 
     df_concat = pd.concat(dfs, ignore_index=True)
 
     # voltando os tickers ao nome original
     df_concat["ticker"] = df_concat["ticker"].map(yahoo_map)
 
-    def build_latest_prices_spark_df(df, spark, schema) -> DataFrame:
+    def build_latest_prices_spark_df(df_in, spark_session, spark_schema) -> DataFrame:
         """
-            Normaliza os tipos do DataFrame pandas recebido e o converte para um DataFrame Spark com o schema informado. 
-            Em seguida, seleciona para cada ticker o preço de fechamento mais recente com valor válido, 
-            considerando apenas registros com `close` não nulo e maior que zero.
+        Normaliza os tipos do DataFrame pandas recebido e o converte para um DataFrame Spark com o schema informado.
+        Em seguida, seleciona para cada ticker o preço de fechamento mais recente com valor válido,
+        considerando apenas registros com `close` não nulo e maior que zero.
 
-            Retorna um DataFrame Spark final com `data_preco`, `ticker`, `close`, `extracted_at` e `data_apuracao`.
+        Retorna um DataFrame Spark final com `data_preco`, `ticker`, `close`, `extracted_at` e `data_apuracao`.
         """
-        df = df.copy()
+        df_local = df_in.copy()
 
-        # garante tipos compatíveis no pandas antes da conversão
-        df["data_preco"] = pd.to_datetime(df["data_preco"], errors="coerce").dt.date
-        df["ticker"] = df["ticker"].astype("string")
-        df["close"] = pd.to_numeric(df["close"], errors="coerce")
-        df["extracted_at"] = pd.to_datetime(df["extracted_at"], errors="coerce")
+        df_local["data_preco"] = pd.to_datetime(df_local["data_preco"], errors="coerce").dt.date
+        df_local["ticker"] = df_local["ticker"].astype("string")
+        df_local["close"] = pd.to_numeric(df_local["close"], errors="coerce")
+        df_local["extracted_at"] = pd.to_datetime(df_local["extracted_at"], errors="coerce")
 
-        spark_df = spark.createDataFrame(df, schema)
+        spark_df = spark_session.createDataFrame(df_local, spark_schema)
         spark_df.createOrReplaceTempView("ticker_prices_raw")
 
-        df_final = spark.sql("""
+        df_latest = spark_session.sql("""
             SELECT 
                 data_preco,
                 ticker,
@@ -182,9 +200,9 @@ def get_tickers_price(df: DataFrame, lookback_days: int = 7) -> DataFrame:
             WHERE rn = 1
         """)
 
-        return df_final
-    
-    df_final = build_latest_prices_spark_df(df_concat, spark, schema)
+        return df_latest
+
+    df_final = build_latest_prices_spark_df(df_concat, spark, raw_schema)
 
     returned_prices = [
         row.asDict(recursive=True)
@@ -223,16 +241,24 @@ def get_tickers_price(df: DataFrame, lookback_days: int = 7) -> DataFrame:
 
     return df_final
 
+
 def handler_tickers_cache(df_prices: DataFrame, cache_dir: str | None = None) -> DataFrame:
     """
-        Atualiza o cache parquet e csv de preços de tickers. 
-        Se já existir cache, faz union com os dados novos e deduplica por `ticker` e `data_preco`, 
-        mantendo o registro com `extracted_at` mais recente. 
-        Ao final, grava o resultado em uma pasta temporária, substitui a pasta oficial e remove a temporária.
+    Atualiza o cache parquet e csv de preços de tickers com salvaguarda automática (backup).
+    Se já existir cache, faz union com os dados novos e deduplica por `ticker` e `data_preco`,
+    mantendo o registro com `extracted_at` mais recente.
+    Antes da substituição atômica da pasta oficial, gera uma cópia de segurança em
+    `tickers_cache_backup/`.
+
+    Parâmetros:
+        df_prices: DataFrame PySpark com os preços novos extraídos do Yahoo Finance.
+        cache_dir: Caminho opcional customizado para o diretório de cache.
+
+    Retorna:
+        DataFrame PySpark consolidado do cache atualizado.
     """
     spark = df_prices.sparkSession
 
-    # Default path: project_root/data/silver/tickers_cache
     if cache_dir is None:
         project_root = Path(__file__).resolve().parents[2]
         final_dir = project_root / "data" / "silver" / "tickers_cache"
@@ -271,7 +297,6 @@ def handler_tickers_cache(df_prices: DataFrame, cache_dir: str | None = None) ->
         logger.info("💾 CACHE | Cache not found | action=create")
         df_all = df_new
 
-    # logica de dedup e escrita do parquet feito com pandas para evitar necessidade de configuracao de ambiente hadoop
     df_dedup = (
         df_all
         .sort_values(["ticker", "data_preco", "extracted_at"], ascending=[True, True, False])
@@ -291,10 +316,20 @@ def handler_tickers_cache(df_prices: DataFrame, cache_dir: str | None = None) ->
         shutil.rmtree(temp_dir)
 
     temp_dir.mkdir(parents=True, exist_ok=True)
-    
+
     logger.info("💾 CACHE | Writing files | parquet=%s | csv=%s", temp_parquet_file, temp_csv_file)
     df_dedup.to_parquet(temp_parquet_file, index=False)
     df_dedup.to_csv(temp_csv_file, index=False)
+
+    # Política de salvaguarda (DEB-01): mantém backup do último cache válido antes da substituição
+    if final_parquet_file.exists():
+        backup_dir = final_dir.parent / f"{final_dir.name}_backup"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(final_parquet_file, backup_dir / "tickers_cache_backup.parquet")
+        final_csv_file = final_dir / "tickers_cache.csv"
+        if final_csv_file.exists():
+            shutil.copy2(final_csv_file, backup_dir / "tickers_cache_backup.csv")
+        logger.info("💾 CACHE | Backup updated | path=%s", backup_dir)
 
     if final_dir.exists():
         shutil.rmtree(final_dir)
@@ -303,4 +338,5 @@ def handler_tickers_cache(df_prices: DataFrame, cache_dir: str | None = None) ->
 
     logger.info("💾 CACHE | Update completed | path=%s", final_dir)
 
-    return spark.createDataFrame(df_dedup)
+    df_cache_spark = spark.createDataFrame(df_dedup)
+    return df_cache_spark
