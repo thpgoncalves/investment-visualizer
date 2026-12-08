@@ -218,7 +218,19 @@ A camada Gold processa o snapshot Silver gerado e entrega **10 datasets** modela
   - Nos **Percentuais** (`variacao_percentual`): Registros com variação `NaN` (ex: ativos recém-adquiridos com apenas 1 snapshot) são filtrados defensivamente, mantendo apenas barras com retornos válidos.
   - **Estado Vazio Elegante:** Caso todas as séries filtradas possuam valores nulos (`valid_df.empty`), tanto `build_grouped_bar_chart` quanto `build_line_chart` aplicam `build_base_layout(title)`, ocultam os eixos numéricos e exibem uma anotação centralizada (`"Sem histórico suficiente para cálculo de variação"` nas barras e `"Sem dados suficientes para exibição"` nas linhas).
 
-### 6.7 Catálogo dos 10 Datasets Gold
+### 6.7 Padronização Dinâmica de Cores e Ordenação nos Gráficos (`app/components/charts.py`)
+* **Problema Resolvido:** Atribuir cores pelo índice de aparição no DataFrame (`unique()`) fazia a mesma série (ativo ou instituição) trocar de cor entre gráficos de linha e barra, entre seções de Absolutos e Percentuais (quando séries com `NaN` eram descartadas) e nos gráficos de pizza entre abas.
+* **Arquitetura Implementada (Zero Hardcoding de Ativos/Instituições):**
+  - **Paleta Estendida:** `CHART_COLORS` possui 16 cores harmônicas ao tema do app (com rotação circular segura acima de 16 séries), evitando colisões em instituições com muitos ativos.
+  - **Cores Estruturais e Semânticas Reservadas:**
+    - `SPECIAL_SERIES_COLORS`: `ALL` (cor primária `#cb785c`) e `Capital Investido` (cinza-azulado `#607580` tracejado), reservadas exclusivamente para essas séries.
+    - `PIE_CATEGORY_COLORS`: cores fixas para as categorias canônicas do schema Silver (`stock`, `renda fixa`, `cripto`, `nacional`, `internacional`), com atribuição dinâmica automática caso novas categorias surjam no futuro.
+  - **Mapa Dinâmico por Página (`collect_series_names` + `build_series_color_map`):**
+    - Cada página (`home.py`, `aportes.py`, `page_1.py`..`page_4.py`) gera um único `color_map` sobre a união de todas as séries dos datasets da aba **antes** de filtros temporais e remoção de `NaN`s, repassando esse mapa para todos os gráficos de linha e barra da aba.
+    - Novas instituições ou novos investimentos adicionados em `data/bronze/economias.csv` recebem cores automaticamente de forma determinística (ordem canônica: `ALL` primeiro, séries em ordem alfabética case-insensitive, `Capital Investido` por último), sem exigir edição de código.
+    - A página `aportes.py` compartilha o mesmo universo de instituições de `home_barras` quando disponível, garantindo paridade de cores entre Home e Aportes.
+
+### 6.8 Catálogo dos 10 Datasets Gold
 
 Gerados na pasta `data/gold/{YYYYMM}/` no formato `{YYYYMM}_gold_{nome}_snapshot.csv`:
 

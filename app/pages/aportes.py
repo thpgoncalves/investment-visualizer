@@ -3,7 +3,12 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from app.components.charts import build_grouped_bar_chart, build_line_chart
+from app.components.charts import (
+    build_grouped_bar_chart,
+    build_line_chart,
+    build_series_color_map,
+    collect_series_names,
+)
 from app.components.commons import (
     build_aportes_table_display,
     build_aportes_table_column_config,
@@ -85,6 +90,15 @@ df_aportes_linha = df_aportes_linha.sort_values(["data_apuracao", "instituicao_f
 df_aportes_barras = pd.read_csv(aportes_barras_path)
 df_aportes_barras["data_apuracao"] = pd.to_datetime(df_aportes_barras["data_apuracao"])
 df_aportes_barras = df_aportes_barras.sort_values(["ano", "instituicao_fin"])
+
+color_universe_dfs = [df_aportes_linha, df_aportes_barras]
+home_barras_path = build_gold_path("home_barras")
+if home_barras_path.exists():
+    color_universe_dfs.append(pd.read_csv(home_barras_path, usecols=["instituicao_fin"]))
+
+aportes_color_map = build_series_color_map(
+    collect_series_names(color_universe_dfs, "instituicao_fin")
+)
 
 df_aportes_matriz = build_aportes_matrix(df_aportes_linha)
 
@@ -174,6 +188,7 @@ with st.container(border=True):
                     x_col="mes",
                     y_col="valor_total",
                     series_col="instituicao_fin",
+                    color_map=aportes_color_map,
                 ),
                 width="stretch",
             )
@@ -186,6 +201,7 @@ with st.container(border=True):
                     x_col="ano",
                     y_col="valor_total",
                     series_col="instituicao_fin",
+                    color_map=aportes_color_map,
                 ),
                 width="stretch",
             )

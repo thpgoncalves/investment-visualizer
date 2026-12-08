@@ -6,6 +6,8 @@ from app.components.charts import (
     build_grouped_bar_chart,
     build_line_chart,
     build_pie_chart,
+    build_series_color_map,
+    collect_series_names,
 )
 from app.components.commons import (
     filter_temporal_window,
@@ -50,6 +52,10 @@ df_pizza_expo = df_pizza_expo[df_pizza_expo['instituicao_fin'] == 'ALL']
 df_home_linha = pd.read_csv(home_linha_path, sep=',')
 
 df_home_barra = pd.read_csv(home_barra_path, sep=',')
+
+home_color_map = build_series_color_map(
+    collect_series_names([df_home_linha, df_home_barra], "instituicao_fin")
+)
 
 page_home = PAGES['home']
 page_1    = PAGES['page_1']
@@ -198,7 +204,8 @@ with st.container(border=True):
                     title="Evolução Mensal",
                     x_col='mes',
                     y_col='valor_total',
-                    series_col='instituicao_fin'
+                    series_col='instituicao_fin',
+                    color_map=home_color_map,
                 ),
                 width='stretch',
             )
@@ -210,7 +217,8 @@ with st.container(border=True):
                     title="Evolução Anual",
                     x_col='rotulo_ano', 
                     y_col='valor_total',
-                    series_col='instituicao_fin'
+                    series_col='instituicao_fin',
+                    color_map=home_color_map,
                 ),
                 width='stretch',
             )
@@ -238,7 +246,8 @@ with st.container(border=True):
                     x_col='mes',
                     y_col='variacao_percentual',
                     series_col='instituicao_fin',
-                    percentual=True
+                    percentual=True,
+                    color_map=home_color_map,
                 ),
                 width='stretch',
             )
@@ -251,7 +260,8 @@ with st.container(border=True):
                     x_col='rotulo_ano', 
                     y_col='variacao_percentual',
                     series_col='instituicao_fin',
-                    percentual=True
+                    percentual=True,
+                    color_map=home_color_map,
                 ),
                 width='stretch',
             )

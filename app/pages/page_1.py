@@ -6,6 +6,8 @@ from app.components.charts import (
     build_grouped_bar_chart,
     build_line_chart,
     build_pie_chart,
+    build_series_color_map,
+    collect_series_names,
 )
 from app.components.commons import (
     build_investments_table_display,
@@ -73,6 +75,10 @@ home_barra_path = f"data/gold/{selected_yyyymm}/{selected_yyyymm}_gold_instituic
 df_home_barra = pd.read_csv(home_barra_path)
 
 df_home_barra_filtrado = df_home_barra[df_home_barra['instituicao_fin'] == PAGE_SCOPE_VALUE]
+
+institution_color_map = build_series_color_map(
+    collect_series_names([df_instituicao_linha_filtrado, df_home_barra_filtrado], "nome")
+)
 
 with st.container(border=True):
     st.markdown(
@@ -184,7 +190,8 @@ with st.container(border=True):
                     title="Evolução Mensal",
                     x_col='mes',
                     y_col='valor_total',
-                    series_col='nome'
+                    series_col='nome',
+                    color_map=institution_color_map,
                 ),
                 width='stretch',
             )
@@ -196,7 +203,8 @@ with st.container(border=True):
                     title="Evolução Anual",
                     x_col='rotulo_ano', 
                     y_col='valor_total',
-                    series_col='nome'
+                    series_col='nome',
+                    color_map=institution_color_map,
                 ),
                 width='stretch',
             )
@@ -221,7 +229,8 @@ with st.container(border=True):
                     x_col='mes',
                     y_col='variacao_percentual',
                     series_col='nome',
-                    percentual=True
+                    percentual=True,
+                    color_map=institution_color_map,
                 ),
                 width='stretch',
             )
@@ -234,7 +243,8 @@ with st.container(border=True):
                     x_col='rotulo_ano', 
                     y_col='variacao_percentual',
                     series_col='nome',
-                    percentual=True
+                    percentual=True,
+                    color_map=institution_color_map,
                 ),
                 width='stretch',
             )
