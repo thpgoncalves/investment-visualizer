@@ -397,6 +397,179 @@ def get_annual_asset_variation(
     return df_result
 
 
+def get_annual_twr_variation(
+    df_monthly: DataFrame,
+    partition_columns: list[str],
+    date_column: str = "data_apuracao",
+    year_column: str = "ano",
+    value_column: str = "valor_total",
+    return_column: str = "variacao_percentual",
+) -> DataFrame:
+    """
+    Calcula a variação anual e YTD por Time-Weighted Return (TWR), compondo os retornos
+    percentuais mensais da partição dentro de cada ano civil.
+
+    Fórmula:
+        TWR_ano (%) = (prod_{m in ano} (1 + r_m / 100) - 1) * 100
+
+    Regra de Negócio:
+        - O 'valor_total' e 'data_apuracao' retornados correspondem ao último snapshot do ano.
+        - Meses sem variação (ex: primeiro snapshot histórico da partição) são ignorados no produto.
+        - Caso nenhum mês do ano possua retorno válido (histórico insuficiente), retorna None.
+        - Caso algum mês registre perda total (<= -100%), o retorno composto resulta em -100.0%.
+
+    Parâmetros:
+        df_monthly: DataFrame PySpark com posições e retornos percentuais mensais.
+        partition_columns: Lista de colunas de partição (ex: ['instituicao_fin'], ['instituicao_fin', 'nome'] ou []).
+        date_column: Nome da coluna de data (padrão 'data_apuracao').
+        year_column: Nome da coluna de ano (padrão 'ano').
+        value_column: Nome da coluna de valor patrimonial (padrão 'valor_total').
+        return_column: Nome da coluna de retorno mensal percentual a compor.
+
+    Retorna:
+        DataFrame PySpark com uma linha por (partição, ano) contendo data de fechamento,
+        'valor_total' final do ano e 'variacao_percentual' composta via TWR.
+    """
+    logger.info(
+        "🥇 GOLD | Calculating annual & YTD TWR variation | return_col=%s | partitions=%s",
+        return_column,
+        partition_columns,
+    )
+    if partition_columns:
+        group_keys = [*partition_columns, year_column]
+        window_year_desc = Window.partitionBy(*group_keys).orderBy(F.col(date_column).desc())
+    else:
+        group_keys = [year_column]
+        window_year_desc = Window.partitionBy(year_column).orderBy(F.col(date_column).desc())
+
+    is_valid_return = F.col(return_column).isNotNull() & ~F.isnan(F.col(return_column))
+
+    df_prepared = (
+        df_monthly
+        .withColumn("_rn_last", F.row_number().over(window_year_desc))
+        .withColumn("_factor", F.lit(1.0) + (F.col(return_column) / F.lit(100.0)))
+        .withColumn(
+            "_has_total_loss",
+            F.when(is_valid_return & (F.col("_factor") <= 0.0), F.lit(1))
+            .otherwise(F.lit(0)),
+        )
+        .withColumn(
+            "_log_factor",
+            F.when(is_valid_return & (F.col("_factor") > 0.0), F.log(F.col("_factor")))
+            .otherwise(F.lit(None).cast("double")),
+        )
+        .withColumn(
+            "_valid_return",
+            F.when(is_valid_return, F.lit(1)).otherwise(F.lit(0)),
+        )
+    )
+
+    df_agg = (
+        df_prepared
+        .groupBy(*group_keys)
+        .agg(
+            F.max(F.when(F.col("_rn_last") == 1, F.col(date_column))).alias(date_column),
+            F.max(F.when(F.col("_rn_last") == 1, F.col(value_column))).alias(value_column),
+            F.sum(F.col("_log_factor")).alias("_sum_log_factor"),
+            F.sum(F.col("_valid_return")).alias("_valid_count"),
+            F.max(F.col("_has_total_loss")).alias("_any_total_loss"),
+        )
+    )
+
+    df_result = (
+        df_agg
+        .withColumn(
+            "variacao_percentual",
+            F.when(F.col("_valid_count") == 0, F.lit(None).cast("double"))
+            .when(F.col("_any_total_loss") == 1, F.lit(-100.0))
+            .otherwise(F.round((F.exp(F.col("_sum_log_factor")) - F.lit(1.0)) * F.lit(100.0), 2)),
+        )
+        .drop("_sum_log_factor", "_valid_count", "_any_total_loss")
+    )
+
+    return df_result
+
+
+def build_monthly_asset_returns(df_silver: DataFrame) -> DataFrame:
+    """
+    Constrói a tabela base unificada de posições e retornos mensais por ativo
+    utilizada tanto na Home quanto nas páginas das instituições.
+
+    Regra de Negócio:
+        - Ativos com metodo_retorno == 'cdi' (reservas de emergência): utilizam o rendimento
+          composto oficial do CDI do intervalo (cdi_periodo_pct), ficando imunes a depósitos
+          ou saques realizados na reserva.
+        - Demais ativos (metodo_retorno == 'cota'): utilizam a variação percentual da cota/preço
+          unitário (preco_atual), ficando imunes a novas compras ou vendas parciais de cotas.
+        - Calcula os termos de ponderação (_weighted_gain e _base_weight) com base no valor_total
+          do período anterior (t-1) para consolidação TWR por instituição e geral (ALL).
+
+    Parâmetros:
+        df_silver: DataFrame PySpark da camada Silver já enriquecido com preços e CDI.
+
+    Retorna:
+        DataFrame PySpark com colunas de posição mensal, variação exata (_var_mensal),
+        variação arredondada (variacao_percentual) e pesos de consolidação.
+    """
+    logger.info("🥇 GOLD | Building unified monthly asset returns (cota + CDI)")
+    df_grouped = (
+        df_silver
+        .groupBy("data_apuracao", "ano", "mes", "instituicao_fin", "nome")
+        .agg(
+            F.round(F.sum(F.col("valor_total")), 2).alias("valor_total"),
+            F.first(F.col("preco_atual")).alias("preco_atual"),
+            F.coalesce(F.first(F.col("metodo_retorno")), F.lit("cota")).alias("metodo_retorno"),
+            F.first(F.col("cdi_periodo_pct")).alias("cdi_periodo_pct"),
+        )
+    )
+
+    asset_window = Window.partitionBy("instituicao_fin", "nome").orderBy(F.col("data_apuracao").asc())
+
+    df_result = (
+        df_grouped
+        .withColumn("_prev_preco", F.lag(F.col("preco_atual")).over(asset_window))
+        .withColumn("_prev_valor", F.lag(F.col("valor_total")).over(asset_window))
+        .withColumn(
+            "_var_mensal",
+            F.when(
+                (F.col("metodo_retorno") == F.lit("cdi"))
+                & F.col("cdi_periodo_pct").isNotNull()
+                & ~F.isnan(F.col("cdi_periodo_pct")),
+                F.col("cdi_periodo_pct"),
+            )
+            .when(
+                (F.col("metodo_retorno") != F.lit("cdi"))
+                & F.col("_prev_preco").isNotNull()
+                & (F.col("_prev_preco") > 0),
+                ((F.col("preco_atual") - F.col("_prev_preco")) / F.col("_prev_preco")) * F.lit(100.0),
+            )
+            .otherwise(F.lit(None).cast("double")),
+        )
+        .withColumn(
+            "variacao_percentual",
+            F.when(F.col("_var_mensal").isNotNull(), F.round(F.col("_var_mensal"), 2))
+            .otherwise(F.lit(None).cast("double")),
+        )
+        .withColumn(
+            "_weighted_gain",
+            F.when(
+                F.col("_var_mensal").isNotNull() & F.col("_prev_valor").isNotNull() & (F.col("_prev_valor") > 0),
+                F.col("_prev_valor") * F.col("_var_mensal"),
+            ).otherwise(F.lit(0.0)),
+        )
+        .withColumn(
+            "_base_weight",
+            F.when(
+                F.col("_var_mensal").isNotNull() & F.col("_prev_valor").isNotNull() & (F.col("_prev_valor") > 0),
+                F.col("_prev_valor"),
+            ).otherwise(F.lit(0.0)),
+        )
+        .drop("_prev_preco", "_prev_valor")
+    )
+
+    return df_result
+
+
 def get_latest_portfolio_snapshot(df_silver: DataFrame) -> DataFrame:
     """
     Extrai a última foto de posições da carteira particionando estritamente por instituição.
@@ -493,26 +666,51 @@ def build_contributions_context(df_silver: DataFrame) -> dict[str, DataFrame]:
 def build_home_metrics(
     df_silver: DataFrame,
     contributions_ctx: dict[str, DataFrame],
+    df_monthly_assets: DataFrame | None = None,
 ) -> dict[str, DataFrame]:
     """
-    Gera os datasets analíticos da tela inicial (Home): evolução temporal mensal,
-    cartões com últimas posições e barras anuais deduzindo aportes.
+    Gera os datasets analíticos da tela inicial (Home): evolução temporal mensal via TWR
+    ponderado por cota/CDI, cartões com últimas posições, barras anuais compostas via TWR
+    e série de referência Capital Investido (Escada de Aportes).
 
     Parâmetros:
         df_silver: DataFrame PySpark da camada Silver.
         contributions_ctx: Dicionário contendo as tabelas base de aportes.
+        df_monthly_assets: DataFrame opcional de retornos mensais unificados por ativo.
 
     Retorna:
         Dicionário com 'home_linha', 'home_botoes' e 'home_barras'.
     """
     log_section_separator(logger)
-    logger.info("🥇 GOLD | Building home metrics (linha, botoes, barras)")
+    logger.info("🥇 GOLD | Building home metrics (linha, botoes, barras — TWR)")
 
-    # 1. Home Linha
+    df_assets_base = (
+        df_monthly_assets
+        if df_monthly_assets is not None
+        else build_monthly_asset_returns(df_silver)
+    )
+
+    # 1. Home Linha (retorno mensal ponderado por cota/CDI — idêntico ao ALL de cada instituição)
     df_instituicao = (
-        df_silver
+        df_assets_base
         .groupBy("data_apuracao", "ano", "mes", "instituicao_fin")
-        .agg(F.sum(F.col("valor_total")).alias("valor_total"))
+        .agg(
+            F.round(F.sum(F.col("valor_total")), 2).alias("valor_total"),
+            F.sum(F.col("_weighted_gain")).alias("_total_gain"),
+            F.sum(F.col("_base_weight")).alias("_total_weight"),
+        )
+        .withColumn(
+            "_var_mensal_raw",
+            F.when(
+                F.col("_total_weight") > 0,
+                F.col("_total_gain") / F.col("_total_weight"),
+            ).otherwise(F.lit(None).cast("double")),
+        )
+        .withColumn(
+            "variacao_percentual",
+            F.when(F.col("_var_mensal_raw").isNotNull(), F.round(F.col("_var_mensal_raw"), 2))
+            .otherwise(F.lit(None).cast("double")),
+        )
         .select(
             F.col("data_apuracao"),
             F.col("ano"),
@@ -520,14 +718,32 @@ def build_home_metrics(
             F.lit("INSTITUICAO").alias("tipo_escopo"),
             F.col("instituicao_fin"),
             F.lit("valor_total").alias("nome_metrica"),
-            F.round(F.col("valor_total"), 2).alias("valor_total"),
+            F.col("valor_total"),
+            F.col("variacao_percentual"),
+            F.col("_var_mensal_raw"),
         )
     )
 
     df_total = (
-        df_silver
+        df_assets_base
         .groupBy("data_apuracao", "ano", "mes")
-        .agg(F.sum(F.col("valor_total")).alias("valor_total"))
+        .agg(
+            F.round(F.sum(F.col("valor_total")), 2).alias("valor_total"),
+            F.sum(F.col("_weighted_gain")).alias("_total_gain"),
+            F.sum(F.col("_base_weight")).alias("_total_weight"),
+        )
+        .withColumn(
+            "_var_mensal_raw",
+            F.when(
+                F.col("_total_weight") > 0,
+                F.col("_total_gain") / F.col("_total_weight"),
+            ).otherwise(F.lit(None).cast("double")),
+        )
+        .withColumn(
+            "variacao_percentual",
+            F.when(F.col("_var_mensal_raw").isNotNull(), F.round(F.col("_var_mensal_raw"), 2))
+            .otherwise(F.lit(None).cast("double")),
+        )
         .select(
             F.col("data_apuracao"),
             F.col("ano"),
@@ -535,34 +751,22 @@ def build_home_metrics(
             F.lit("HOME").alias("tipo_escopo"),
             F.lit("ALL").alias("instituicao_fin"),
             F.lit("valor_total").alias("nome_metrica"),
-            F.round(F.col("valor_total"), 2).alias("valor_total"),
+            F.col("valor_total"),
+            F.col("variacao_percentual"),
+            F.col("_var_mensal_raw"),
         )
     )
 
-    df_home_linha_base = (
-        df_instituicao.unionByName(df_total)
-        .join(contributions_ctx["df_aportes_lookup"], on=["data_apuracao", "instituicao_fin"], how="left")
-        .fillna({"aporte": 0.0})
-    )
-
-    df_home_linha = (
-        get_variation_with_flow(
-            df_home_linha_base,
-            value_column="valor_total",
-            flow_column="aporte",
-            period_column="data_apuracao",
-            partition_columns=["instituicao_fin"],
-        )
-        .select(
-            "data_apuracao",
-            "ano",
-            "mes",
-            "tipo_escopo",
-            "instituicao_fin",
-            "nome_metrica",
-            "valor_total",
-            "variacao_percentual",
-        )
+    df_home_linha_with_raw = df_instituicao.unionByName(df_total)
+    df_home_linha = df_home_linha_with_raw.select(
+        "data_apuracao",
+        "ano",
+        "mes",
+        "tipo_escopo",
+        "instituicao_fin",
+        "nome_metrica",
+        "valor_total",
+        "variacao_percentual",
     )
 
     # 2. Home Botoes
@@ -574,13 +778,13 @@ def build_home_metrics(
         .drop("rn")
     )
 
-    # 3. Home Barras
+    # 3. Home Barras (TWR anual/YTD composto a partir dos retornos mensais exatos)
     max_ano = df_silver.agg(F.max("ano")).first()[0]
     df_home_barras = (
-        get_annual_variation_with_flow(
-            df_monthly=df_home_linha,
-            df_contributions=contributions_ctx["df_aportes_lookup"],
+        get_annual_twr_variation(
+            df_monthly=df_home_linha_with_raw,
             partition_columns=["instituicao_fin"],
+            return_column="_var_mensal_raw",
         )
         .withColumn("tipo_escopo", F.lit("HOME"))
         .withColumn("nome_metrica", F.lit("valor_total_anual"))
@@ -605,9 +809,10 @@ def build_home_metrics(
         contributions_ctx["df_aportes_total_sum"]
         .select("data_apuracao", "aporte")
     )
+    df_total_for_capital = df_total.drop("variacao_percentual", "_var_mensal_raw")
     df_home_capital_aportado = (
         get_cumulative_capital(
-            df_totals=df_total,
+            df_totals=df_total_for_capital,
             df_contributions=df_aportes_total_only,
             partition_columns=[],
             date_column="data_apuracao",
@@ -843,97 +1048,48 @@ def build_institution_metrics(
     df_silver: DataFrame,
     df_dados_atuais: DataFrame,
     contributions_ctx: dict[str, DataFrame],
+    df_monthly_assets: DataFrame | None = None,
 ) -> dict[str, DataFrame]:
     """
     Gera os datasets analíticos específicos de cada instituição financeira:
-    evolução mensal por ativo e total, tabela detalhada com retorno acumulado vs preço médio
-    e evolução anual em barras.
+    evolução mensal por ativo (cota ou CDI) e consolidado ponderado (ALL),
+    tabela detalhada com retorno acumulado vs preço médio e evolução anual em barras via TWR.
 
     Parâmetros:
         df_silver: DataFrame PySpark da camada Silver.
         df_dados_atuais: DataFrame PySpark contendo a última foto por instituição.
         contributions_ctx: Dicionário contendo as tabelas base de aportes.
+        df_monthly_assets: DataFrame opcional de retornos mensais unificados por ativo.
 
     Retorna:
         Dicionário com 'instituicao_linha', 'instituicao_label' e 'instituicao_barras'.
     """
     log_section_separator(logger)
-    logger.info("🥇 GOLD | Building institution metrics (linha, label, barras)")
+    logger.info("🥇 GOLD | Building institution metrics (linha, label, barras — TWR)")
+
+    df_assets_base = (
+        df_monthly_assets
+        if df_monthly_assets is not None
+        else build_monthly_asset_returns(df_silver)
+    )
 
     # 1. Instituição Linha
-    # Ativos individuais: variação mensal calculada sobre a cota/preço unitário
-    df_instituicao_ativos_raw = (
-        df_silver
-        .groupBy("data_apuracao", "ano", "mes", "instituicao_fin", "nome")
-        .agg(
-            F.sum(F.col("valor_total")).alias("valor_total"),
-            F.first(F.col("preco_atual")).alias("preco_atual"),
-        )
-        .select(
-            F.col("data_apuracao"),
-            F.col("ano"),
-            F.col("mes"),
-            F.col("instituicao_fin"),
-            F.col("nome"),
-            F.round(F.col("valor_total"), 2).alias("valor_total"),
-            F.col("preco_atual"),
-            F.lit("valor_total").alias("nome_metrica"),
-            F.lit("INSTITUICAO").alias("tipo_escopo"),
-        )
+    # Ativos individuais: variação mensal por cota (ou CDI oficial para tipo reserva)
+    df_instituicao_ativos = df_assets_base.select(
+        F.col("data_apuracao"),
+        F.col("ano"),
+        F.col("mes"),
+        F.col("instituicao_fin"),
+        F.col("nome"),
+        F.col("valor_total"),
+        F.lit("valor_total").alias("nome_metrica"),
+        F.lit("INSTITUICAO").alias("tipo_escopo"),
+        F.col("variacao_percentual"),
     )
 
-    df_instituicao_ativos = (
-        get_variation(
-            df_instituicao_ativos_raw,
-            value_column="preco_atual",
-            period_column="data_apuracao",
-            partition_columns=["instituicao_fin", "nome"],
-        )
-        .select(
-            "data_apuracao",
-            "ano",
-            "mes",
-            "instituicao_fin",
-            "nome",
-            "valor_total",
-            "nome_metrica",
-            "tipo_escopo",
-            "variacao_percentual",
-        )
-    )
-
-    # Consolidado da instituição (nome == 'ALL'): rentabilidade ponderada dos ativos da instituição
-    # Pondera a oscilação da cota de cada ativo pelo seu patrimônio no período anterior (t-1)
-    asset_window = Window.partitionBy("instituicao_fin", "nome").orderBy(F.col("data_apuracao").asc())
-    df_ativos_weights = (
-        df_instituicao_ativos_raw
-        .withColumn("_prev_preco", F.lag(F.col("preco_atual")).over(asset_window))
-        .withColumn("_prev_valor", F.lag(F.col("valor_total")).over(asset_window))
-        .withColumn(
-            "_var_cota",
-            F.when(
-                F.col("_prev_preco").isNotNull() & (F.col("_prev_preco") > 0),
-                ((F.col("preco_atual") - F.col("_prev_preco")) / F.col("_prev_preco")) * 100.0,
-            ).otherwise(F.lit(None)),
-        )
-        .withColumn(
-            "_weighted_gain",
-            F.when(
-                F.col("_var_cota").isNotNull() & F.col("_prev_valor").isNotNull(),
-                F.col("_prev_valor") * F.col("_var_cota"),
-            ).otherwise(F.lit(0.0)),
-        )
-        .withColumn(
-            "_base_weight",
-            F.when(
-                F.col("_var_cota").isNotNull() & F.col("_prev_valor").isNotNull(),
-                F.col("_prev_valor"),
-            ).otherwise(F.lit(0.0)),
-        )
-    )
-
-    df_instituicao_total = (
-        df_ativos_weights
+    # Consolidado da instituição (nome == 'ALL'): rentabilidade mensal ponderada pelo patrimônio em t-1
+    df_instituicao_total_with_raw = (
+        df_assets_base
         .groupBy("data_apuracao", "ano", "mes", "instituicao_fin")
         .agg(
             F.round(F.sum("valor_total"), 2).alias("valor_total"),
@@ -941,11 +1097,16 @@ def build_institution_metrics(
             F.sum("_base_weight").alias("_total_weight"),
         )
         .withColumn(
-            "variacao_percentual",
+            "_var_mensal_raw",
             F.when(
                 F.col("_total_weight") > 0,
-                F.round(F.col("_total_gain") / F.col("_total_weight"), 2),
-            ).otherwise(F.lit(None)),
+                F.col("_total_gain") / F.col("_total_weight"),
+            ).otherwise(F.lit(None).cast("double")),
+        )
+        .withColumn(
+            "variacao_percentual",
+            F.when(F.col("_var_mensal_raw").isNotNull(), F.round(F.col("_var_mensal_raw"), 2))
+            .otherwise(F.lit(None).cast("double")),
         )
         .select(
             F.col("data_apuracao"),
@@ -957,9 +1118,11 @@ def build_institution_metrics(
             F.lit("valor_total").alias("nome_metrica"),
             F.lit("INSTITUICAO").alias("tipo_escopo"),
             F.col("variacao_percentual"),
+            F.col("_var_mensal_raw"),
         )
     )
 
+    df_instituicao_total = df_instituicao_total_with_raw.drop("_var_mensal_raw")
     df_instituicao_linha = df_instituicao_ativos.unionByName(df_instituicao_total)
 
     # 2. Instituição Labels
@@ -1048,21 +1211,34 @@ def build_institution_metrics(
         )
     )
 
-    # 3. Instituição Barras
-    df_inst_barras_ativos = (
+    # 3. Instituição Barras (ativos cota por preço unitário; reservas CDI e ALL por TWR composto)
+    df_assets_cota = df_assets_base.filter(F.col("metodo_retorno") != F.lit("cdi"))
+    df_assets_cdi = df_assets_base.filter(F.col("metodo_retorno") == F.lit("cdi"))
+
+    df_inst_barras_cota = (
         get_annual_asset_variation(
-            df_monthly_assets=df_instituicao_ativos_raw,
+            df_monthly_assets=df_assets_cota,
             partition_columns=["instituicao_fin", "nome"],
         )
         .withColumn("nome_metrica", F.lit("valor_total_anual"))
         .withColumn("tipo_escopo", F.lit("INSTITUICAO"))
     )
 
+    df_inst_barras_cdi = (
+        get_annual_twr_variation(
+            df_monthly=df_assets_cdi,
+            partition_columns=["instituicao_fin", "nome"],
+            return_column="_var_mensal",
+        )
+        .withColumn("nome_metrica", F.lit("valor_total_anual"))
+        .withColumn("tipo_escopo", F.lit("INSTITUICAO"))
+    )
+
     df_inst_barras_total = (
-        get_annual_variation_with_flow(
-            df_monthly=df_instituicao_total,
-            df_contributions=contributions_ctx["df_aportes_inst_sum"],
+        get_annual_twr_variation(
+            df_monthly=df_instituicao_total_with_raw,
             partition_columns=["instituicao_fin"],
+            return_column="_var_mensal_raw",
         )
         .withColumn("nome", F.lit("ALL"))
         .withColumn("nome_metrica", F.lit("valor_total_anual"))
@@ -1071,7 +1247,9 @@ def build_institution_metrics(
 
     max_ano = df_silver.agg(F.max("ano")).first()[0]
     df_instituicao_barras = (
-        df_inst_barras_ativos.unionByName(df_inst_barras_total)
+        df_inst_barras_cota
+        .unionByName(df_inst_barras_cdi)
+        .unionByName(df_inst_barras_total)
         .withColumn(
             "rotulo_ano",
             F.when(F.col("ano") == max_ano, F.lit("YTD")).otherwise(F.col("ano").cast("string")),

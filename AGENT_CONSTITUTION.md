@@ -62,7 +62,8 @@ investment-visualizer/
 │   │   └── history/              # Histórico de entradas brutas arquivadas pós-execução
 │   ├── silver/
 │   │   ├── snapshots/            # Snapshots particionados limpos e tipados
-│   │   └── tickers_cache/        # Cache persistente de cotações (Parquet e CSV)
+│   │   ├── tickers_cache/        # Cache persistente de cotações B3 (Parquet e CSV)
+│   │   └── cdi_cache/            # Cache persistente do CDI diário BCB SGS 12 (Parquet e CSV)
 │   └── gold/
 │       └── YYYYMM/               # Partições mensais com os 10 datasets prontos para a UI
 ├── infra/
@@ -76,7 +77,8 @@ investment-visualizer/
     │   └── partition_handler.py  # Gestão de partição e gravação por camada
     ├── silver/
     │   ├── transformations.py    # Pipeline Silver: funções puras (resumo, normalização, tipagem, validação)
-    │   └── tickers.py            # Integração com Yahoo Finance e gestão de cache
+    │   ├── tickers.py            # Integração com Yahoo Finance e gestão de cache
+    │   └── cdi.py                # Integração com API BCB (SGS Série 12 — CDI) e gestão de cache
     └── gold/
         ├── metrics_builders.py   # Cálculos matemáticos puros e builders analíticos por domínio
         └── gold_metrics.py       # Orquestrador analítico (transform_gold) e persistência (save_gold_snapshots)
@@ -104,9 +106,11 @@ flowchart TD
     B --> C["transform_silver()"]
     C --> D["tickers.py (Yahoo Finance + Cache Local)"]
     D --> C
+    C --> D2["cdi.py (API BCB SGS 12 + Cache Local)"]
+    D2 --> C
     C --> E["save_silver_snapshot()"]
     C --> F["transform_gold()"]
-    F --> G["metrics_builders.py (4 Builders de Domínio)"]
+    F --> G["metrics_builders.py (4 Builders de Domínio + TWR)"]
     G --> F
     F --> H["save_gold_snapshots() (10 datasets)"]
     H --> I["archive_bronze_input()"]
@@ -133,12 +137,19 @@ flowchart TD
 4. **Enriquecimento Temporal:** Derivação de `ano`, `mes_num` e `mes` textual.
 5. **Regras de Negócio de Tipagem:**
    - Fundos imobiliários são normalizados para `tipo = "stock"`.
+   - Reservas de liquidez declaradas explicitamente com `tipo` em `("reserva", "reserva de emergencia", "reserva de emergência", "caixinha")` recebem `metodo_retorno = "cdi"` e são normalizadas para `tipo = "renda fixa"` (para manter a distribuição nos gráficos de pizza); todos os demais ativos (incluindo CDBs/títulos de renda fixa convencionais, mesmo com "CDI" no nome) recebem `metodo_retorno = "cota"`.
    - Criptoativos e tickers listados em `INTERNATIONAL_TICKERS` recebem `exposicao = "internacional"`; demais recebem `"nacional"`.
 6. **Cotações e Cache (`pipelines/silver/tickers.py`):**
    - Tickers de ações sem preço informado são consultados no Yahoo Finance via `yfinance` com sufixo `.SA` e lookback de 7 dias.
    - O cache persistente (`data/silver/tickers_cache/`) é atualizado deduplicando por `(ticker, data_preco)`.
    - Aplica-se primeiro o join exato por data de apuração e, como contingência, fallback para o preço mais recente válido.
-7. **Validação Final:** Se qualquer posição permanecer com `preco_atual` ou `valor_total` nulo, a pipeline é imediatamente abortada.
+7. **CDI Oficial e Cache (`pipelines/silver/cdi.py`):**
+   - Acionado exclusivamente quando existem posições com `metodo_retorno = "cdi"` no dataset Silver (caso contrário, `cdi_periodo_pct` é projetada como nula sem chamadas externas).
+   - Consulta a API pública REST do Banco Central do Brasil (SGS Série 12 — CDI diário): `https://api.bcb.gov.br/dados/serie/bcdata.sgs.12/dados?formato=json&dataInicial=dd/MM/yyyy&dataFinal=dd/MM/yyyy` (com busca incremental, janelas de até 5 anos e fallback gracioso via cache local).
+   - Persiste o cache em `data/silver/cdi_cache/` (`cdi_cache.parquet` e `cdi_cache.csv`), deduplicado por `data_cdi`.
+   - Calcula `cdi_periodo_pct` para cada intervalo consecutivo $(d_{t-1}, d_t]$:
+     $$\text{CDI}_{(d_{t-1}, d_t]}(\%) = \left(\prod_{d \in (d_{t-1}, d_t]} \left(1 + \frac{\text{taxa\_diaria}_d}{100}\right) - 1\right) \times 100$$
+8. **Validação Final:** Se qualquer posição permanecer com `preco_atual` ou `valor_total` nulo, a pipeline é imediatamente abortada.
 
 ---
 
@@ -160,22 +171,24 @@ A camada Gold processa o snapshot Silver gerado e entrega **10 datasets** modela
   ```
 * **Efeito:** Apenas os ativos que figuram expressamente no último registro de cada instituição compõem a tabela de posições e os gráficos de pizza.
 
-### 6.2 Rentabilidade Real Descontando Aportes — Opção A
-* **Problema Resolvido:** O dinheiro novo aportado na carteira não pode ser interpretado como valorização ou lucro de investimentos.
-* **Fórmula Adotada (Opção A — Aporte no Final do Mês):**
-  $$\text{Rentabilidade (\%)} = \frac{\text{Valor Atual} - \text{Valor Anterior} - \text{Aporte}}{\text{Valor Anterior}} \times 100$$
-* **Implementação:** Funções `get_variation_with_flow` (mensal) e `get_annual_variation_with_flow` (anual/YTD) em `metrics_builders.py`.
-* **Escopos Aplicados:**
-  - Consolidado Geral da Carteira e Instituições (`ALL` e por instituição na Home: `home_linha`, `home_botoes` e `home_barras`).
-  - Totais anuais da instituição (`ALL` em `instituicao_barras`).
+### 6.2 Rentabilidade Mensal Unificada por Cota e CDI (`build_monthly_asset_returns`)
+* **Problema Resolvido:** Aportes/resgates não registrados, compras/vendas parciais de cotas e rebalanceamentos entre corretoras distorciam a variação percentual quando calculada sobre o saldo total em reais, gerando também divergência entre a Home (`home_linha`) e a aba da instituição (`instituicao_linha`).
+* **Regra por Ativo Individual:**
+  - **Ativos convencionais (`metodo_retorno == 'cota'`):** variação exclusiva do preço unitário/cota:
+    $$r_{i, t} = \frac{\text{preço\_atual}_{i, t} - \text{preço\_atual}_{i, t-1}}{\text{preço\_atual}_{i, t-1}} \times 100$$
+  - **Reservas de liquidez (`metodo_retorno == 'cdi'`):** rendimento composto oficial do CDI no intervalo $(d_{t-1}, d_t]$ (`cdi_periodo_pct`), preservando o saldo real nos gráficos absolutos sem contaminar os percentuais com depósitos ou saques na reserva.
+* **Regra para Consolidados Mensais (Instituição `ALL` e Home `ALL`):** Média ponderada pelo patrimônio de cada ativo no período anterior ($t-1$):
+  $$r_{\text{consolidado}, t} = \frac{\sum_i \left(\text{valor\_total}_{i, t-1} \times r_{i, t}\right)}{\sum_i \text{valor\_total}_{i, t-1}}$$
+* **Paridade Garantida:** `home_linha` (por instituição e `ALL`), `home_botoes` e `instituicao_linha` (`ALL`) consomem a mesma base unificada (`build_monthly_asset_returns`), exibindo exatamente o mesmo percentual mensal em todo o dashboard.
 
-### 6.3 Variação Mensal de Ativos e Carteira nos Gráficos da Instituição (`instituicao_linha`)
-* **Problema Resolvido:** A aquisição de novas cotas de um mesmo ativo entre meses (ex: passar de 10 para 30 cotas) ou novas entradas de capital sem registro explícito de aporte inflavam o patrimônio daquela linha, gerando falsos picos percentuais (ex: +200% em ações ou +50% no consolidado `ALL`).
-* **Regra Adotada para Ativos Individuais (`nome != 'ALL'`):** A variação mede exclusivamente a oscilação da **cota/preço unitário**:
-  $$\text{Variação do Ativo (\%)} = \frac{\text{preço\_atual}_t - \text{preço\_atual}_{t-1}}{\text{preço\_atual}_{t-1}} \times 100$$
-* **Regra Adotada para o Consolidado da Instituição (`nome == 'ALL'`):** A variação mede o **retorno ponderado dos ativos** que compunham a carteira no mês anterior ($t-1$):
-  $$\text{Retorno ALL}_t = \frac{\sum_i \left( \text{valor\_total}_{i, t-1} \times \text{Variação do Ativo}_{i, t} \right)}{\sum_i \text{valor\_total}_{i, t-1}}$$
-  garantindo que o índice da instituição reflita a rentabilidade real das ações em carteira, sem distorções de novas cotas adquiridas.
+### 6.3 Rentabilidade Anual / YTD por TWR Composto (`get_annual_twr_variation`)
+* **Problema Resolvido:** Unifica o acumulado anual/YTD de carteiras, instituições e reservas de liquidez com a rentabilidade mensal ponderada, eliminando falsos lucros/prejuízos em rebalanceamentos entre corretoras e garantindo transição exata na virada de ano civil.
+* **Fórmula Adotada (Time-Weighted Return — TWR):**
+  $$\text{TWR}_{\text{ano}}(\%) = \left(\prod_{m \in \text{ano}} \left(1 + \frac{r_m}{100}\right) - 1\right) \times 100$$
+* **Escopos Aplicados:**
+  - `home_barras` (`ALL` e por instituição).
+  - `instituicao_barras` para o consolidado `ALL` da instituição e para ativos individuais com `metodo_retorno == 'cdi'`.
+  - Ativos individuais convencionais (`metodo_retorno == 'cota'`) em `instituicao_barras` continuam usando `get_annual_asset_variation` (variação da cota no ano).
 
 ### 6.4 Tabela Detalhada de Investimentos (`instituicao_label`)
 * **Regra de Exibição:** Na tabela detalhada de cada instituição, a coluna `Var. %` representa o **retorno acumulado da posição desde a aquisição em relação ao preço médio**:
@@ -200,13 +213,12 @@ A camada Gold processa o snapshot Silver gerado e entrega **10 datasets** modela
   - `rotulo_ano = "YTD"` para o ano corrente (`ano == max_ano`).
   - `rotulo_ano = str(ano)` para qualquer ano civil já encerrado (`ano < max_ano`).
   - **Transição Automática:** Quando o primeiro mês de um novo ano (ex: 2027) for processado, o ano anterior (2026) torna-se automaticamente encerrado, congelando sua barra como `"2026"` consolidado, enquanto o novo ano assume a barra `"YTD"`.
-* **Regra Matemática — Consolidado e Instituições (`get_annual_variation_with_flow`):**
-  - Aplicada em `home_barras` (`ALL` e por instituição) e na série consolidada `ALL` de `instituicao_barras`.
-  - **Anos subsequentes (com ano anterior no histórico):** A base é o patrimônio de fechamento do ano anterior ($V_{\text{fechamento}, a-1}$) e deduzem-se todos os aportes realizados ao longo do ano $a$:
-    $$\text{Variação Anual (\%)} = \frac{V_{\text{fechamento}, a} - V_{\text{fechamento}, a-1} - \sum \text{Aportes}_{a}}{V_{\text{fechamento}, a-1}} \times 100$$
-  - **Ano inicial do histórico (sem ano anterior na base):** A base é o primeiro snapshot registrado naquele ano ($V_{\text{primeiro}, a}$ na data $d_0$) e deduzem-se estritamente os aportes ocorridos após $d_0$:
-    $$\text{Variação YTD Inicial (\%)} = \frac{V_{\text{último}, a} - V_{\text{primeiro}, a} - \sum_{d > d_0} \text{Aportes}_{a, d}}{V_{\text{primeiro}, a}} \times 100$$
-  - **Histórico insuficiente (apenas 1 snapshot registrado em todo o histórico da partição):** Retorna `None` (`NaN`).
+* **Regra Matemática — Consolidado, Instituições e Reservas CDI (`get_annual_twr_variation`):**
+  - Aplicada em `home_barras` (`ALL` e por instituição), na série consolidada `ALL` de `instituicao_barras` e em ativos individuais com `metodo_retorno == 'cdi'`.
+  - Compõe os retornos mensais ponderados ($r_m$) dentro do ano civil avaliado via TWR:
+    $$\text{TWR}_{\text{ano}}(\%) = \left(\prod_{m \in \text{ano}} \left(1 + \frac{r_m}{100}\right) - 1\right) \times 100$$
+  - **Virada de ano automática:** o primeiro mês do ano novo ($a$) já calcula $r_m$ sobre o fechamento do ano anterior ($a-1$), garantindo acumulação exata sobre a base de fechamento do ano passado.
+  - **Histórico insuficiente (nenhum retorno mensal válido no ano):** Retorna `None` (`NaN`).
 * **Regra Matemática — Ativos Individuais (`get_annual_asset_variation`):**
   - Aplicada em `instituicao_barras` para ativos individuais (`nome != 'ALL'`), medindo exclusivamente a oscilação da **cota/preço unitário (`preco_atual`)** para evitar distorções de novas compras ou vendas parciais de cotas:
     $$\text{Variação Anual da Cota (\%)} = \frac{P_{\text{fechamento}, a} - P_{\text{base}}}{P_{\text{base}}} \times 100$$

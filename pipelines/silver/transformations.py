@@ -10,9 +10,17 @@ from pyspark.sql.window import Window
 from infra.spark_utils import normalize_ptbr_number
 from pipelines.shared.logging_utils import log_section_separator
 from pipelines.shared.partition_handler import handler_partitions
+from pipelines.silver.cdi import enrich_with_cdi
 from pipelines.silver.tickers import get_tickers_price, handler_tickers_cache
 
 logger = logging.getLogger(__name__)
+
+RESERVE_ASSET_TYPES = (
+    "reserva",
+    "reserva de emergencia",
+    "reserva de emergência",
+    "caixinha",
+)
 
 INTERNATIONAL_TICKERS = [
     "BERK34",
@@ -195,8 +203,9 @@ def normalize_silver_data(df: DataFrame) -> DataFrame:
 def apply_asset_business_rules(df: DataFrame) -> DataFrame:
     """
     Aplica regras de negócio para classificação e padronização dos ativos:
-    converte fundos imobiliários para 'stock', define exposição nacional ou
-    internacional e projeta os tipos do esquema final da Silver.
+    identifica reservas de liquidez (tipo 'reserva' e sinônimos) marcando metodo_retorno='cdi'
+    e normalizando o tipo para 'renda fixa', converte fundos imobiliários para 'stock',
+    define exposição nacional ou internacional e projeta os tipos do esquema final da Silver.
 
     Parâmetros:
         df: DataFrame PySpark normalizado e enriquecido com datas.
@@ -208,11 +217,21 @@ def apply_asset_business_rules(df: DataFrame) -> DataFrame:
     df_classified = (
         df.withColumn("tipo", F.lower(F.col("tipo")))
         .withColumn(
+            "metodo_retorno",
+            F.when(F.col("tipo").isin(*RESERVE_ASSET_TYPES), F.lit("cdi"))
+            .otherwise(F.lit("cota")),
+        )
+        .withColumn(
             "tipo",
             F.when(
                 F.col("tipo").isin("fundo imobiliario", "fundo imobiliário"),
                 "stock",
-            ).otherwise(F.col("tipo")),
+            )
+            .when(
+                F.col("tipo").isin(*RESERVE_ASSET_TYPES),
+                "renda fixa",
+            )
+            .otherwise(F.col("tipo")),
         )
         .withColumn("instituicao_fin", F.upper(F.col("instituicao_fin")))
         .withColumn(
@@ -243,6 +262,7 @@ def apply_asset_business_rules(df: DataFrame) -> DataFrame:
         F.col("preco_atual").cast("double").alias("preco_atual"),
         F.col("aporte").cast("double").alias("aporte"),
         F.col("exposicao").cast("string").alias("exposicao"),
+        F.col("metodo_retorno").cast("string").alias("metodo_retorno"),
     )
 
     df_result = df_schema
@@ -350,6 +370,7 @@ def _enrich_with_ticker_prices(df: DataFrame, df_cache: DataFrame) -> DataFrame:
             F.col("valor_total").cast("double").alias("valor_total"),
             F.col("aporte"),
             F.col("exposicao"),
+            F.col("metodo_retorno"),
         )
     )
     return df_result
@@ -474,9 +495,10 @@ def transform_silver(df_bronze: DataFrame) -> DataFrame:
     df_normalized = normalize_silver_data(df_summary)
     df_rules = apply_asset_business_rules(df_normalized)
     df_enriched = enrich_with_prices(df_rules)
-    validate_silver_output(df_enriched)
+    df_with_cdi = enrich_with_cdi(df_enriched)
+    validate_silver_output(df_with_cdi)
 
-    df_result = df_enriched
+    df_result = df_with_cdi
     return df_result
 
 
